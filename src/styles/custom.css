@@ -1,0 +1,63 @@
+/* Code block theming for react-syntax-highlighter (needs !important overrides) */
+.code-block-wrapper {
+  position: relative;
+  background-color: #0f172a;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.code-block-wrapper .code-actions {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.code-block-wrapper:hover .code-actions,
+.code-block-wrapper:focus-within .code-actions {
+  opacity: 1;
+}
+
+.markdown-content .code-block {
+  margin: 0 !important;
+  border-radius: 0 0 10px 10px !important;
+  background-color: #0f172a !important;
+  padding: 46px 16px 16px 16px !important;
+  font-size: 13px !important;
+  line-height: 1.55 !important;
+  overflow-x: auto !important;
+  text-align: left !important;
+}
+
+.markdown-content .code-block pre {
+  margin: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+  font-family: 'Consolas', 'Monaco', 'Courier New', monospace !important;
+}
+
+.markdown-content .code-block code {
+  background: none !important;
+  padding: 0 !important;
+  color: #cbd5e1 !important;
+  font-size: 13px !important;
+  font-family: 'Consolas', 'Monaco', 'Courier New', monospace !important;
+  display: block !important;
+  white-space: pre !important;
+}
+
+.markdown-content pre[class*="language-"] {
+  margin: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+}
+
+.markdown-content code[class*="language-"] {
+  background: transparent !important;
+  text-shadow: none !important;
+  font-family: 'Consolas', 'Monaco', 'Courier New', monospace !important;
+}
+
+.markdown-content .code-block .linenumber {
+  color: #475569 !important;
+  padding-right: 16px !important;
+  user-select: none;
+}
