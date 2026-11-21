@@ -1,102 +1,117 @@
-# 🎨 React LLM Chat Interface
+# 🎨 Kitty Frontend: Chat + Agent Timeline
 
-A modern, responsive React-based chat application designed to interact with the LLM backend. The interface is inspired by ChatGPT, featuring smooth transitions, real-time message streaming, and full markdown rendering.
-
----
-
-## 🏗️ Architecture & Component Design
-
-The frontend is structured to maintain a clean separation of concerns, separating visual presentation, state management, and service calls:
-
-```
-                      +-----------------------------+
-                      |           App.js            |
-                      |      (State & API Sync)     |
-                      +------+---------------+------+
-                             |               |
-             +---------------+               +---------------+
-             v                               v
-+------------------------+      +------------------------+
-|    ConversationList    |      |   ConversationDetail   |
-|   (Sidebar & Chats)    |      | (Message Thread & Inp) |
-+------------------------+      +------------------------+
-```
-
-### 1. Root State Container (`src/App.js`)
-- Manages the primary states: `conversations` array and the `activeConversationId`.
-- Orchestrates asynchronous API syncs (fetching chats, starting new conversations, and deleting chats).
-- Controls AbortController references to safely terminate streaming connections when a user changes conversations or sends a new prompt mid-generation.
-
-### 2. Sidebar Navigation (`src/components/ConversationList.js`)
-- Displays conversation items sorted by most recent activity.
-- Handles highlighting of active conversations.
-- Displays truncated previews of the last message and dynamically formatted time indicators.
-- Emits action callbacks for selecting and creating conversations.
-
-### 3. Chat Thread & Input (`src/components/ConversationDetail.js`)
-- Visualizes the message history bubble list (different background colors for user vs. assistant).
-- Implements auto-scrolling to keep the latest generated text in view using `React.useRef`.
-- Integrates the rich text Markdown rendering layer.
-- Handles standard keyboard inputs (e.g., `Enter` to send, `Shift + Enter` for new lines).
-
-### 4. Service Layer (`src/services/chatService.js`)
-- Exposes clean wrapper functions for all backend endpoints.
-- Implements **Server-Sent Events (SSE) streaming** via `sendMessageStream`. It uses the `fetch` API and a `ReadableStream` reader to decode the incoming raw text stream chunk-by-chunk and triggers a callback on each update to provide a smooth, incremental typing effect in the UI.
+React interface for Project Kitty. It supports both short chat turns and durable, long-running agent runs.
 
 ---
 
-## 📝 Markdown & Syntax Highlighting
+## ✨ Features
 
-To display AI responses professionally, the frontend supports rich formatting:
-- **Core Parser**: `react-markdown` parses the raw assistant responses.
-- **GFM Extension**: `remark-gfm` adds support for GitHub Flavored Markdown features (e.g., tables, task lists, strikethroughs).
-- **Syntax Highlighter**: `react-syntax-highlighter` (using the VS Code Dark Plus theme) highlights code snippets with appropriate line numbering and programming language labels.
+- ChatGPT-like conversation sidebar and message thread.
+- Markdown + GFM rendering with syntax highlighting and copy buttons.
+- **Agent mode** toggle (default on):
+  - Creates a durable run on the backend.
+  - Streams progress over resumable SSE.
+  - Shows a live timeline of tool calls and results.
+  - Shows an approval card for file writes and shell commands.
+  - Supports cancel, resume, and dismiss.
+- Classic streaming chat mode for quick conversational turns.
+- Reconnects to active runs after page reloads or network drops.
 
 ---
 
-## 📁 File Structure
+## 🏗️ Components
 
 ```
 src/
+├── App.js                          # State, conversations, run subscriptions
 ├── components/
-│   ├── ConversationDetail.css  # Styles for message bubbles, input area, and typing indicators
-│   ├── ConversationDetail.js   # Chat window logic and markdown/code highlighting
-│   ├── ConversationList.css    # Sidebar styles
-│   └── ConversationList.js     # Sidebar list logic
+│   ├── ConversationList.js         # Sidebar
+│   ├── ConversationDetail.js       # Messages, composer, agent toggle
+│   └── AgentRunPanel.js            # Run status, timeline, approvals
 ├── services/
-│   └── chatService.js          # SSE Streaming client and HTTP API fetch service
-├── utils/
-│   └── helpers.js              # Time formatting, ID generators, and preview helpers
-├── App.css                     # Global variables and flex layout structure
-├── App.js                      # Primary application controller and state container
-├── config.js                   # Application-wide configuration parameters
-└── index.js                    # React entry point
+│   └── chatService.js              # HTTP + resumable SSE client
+├── utils/helpers.js
+├── config.js
+└── index.js
+```
+
+### `App.js`
+
+- Loads conversations and the active conversation's messages.
+- Creates a temporary conversation locally, then persists it on first send.
+- In agent mode, calls `POST /api/runs` and subscribes to `/api/runs/{id}/events`.
+- Restores active runs when switching conversations or reloading.
+- Handles `assistant.delta`, `tool.call`, `tool.result`, `approval.required`, `usage.updated`, and terminal events.
+
+### `AgentRunPanel.js`
+
+Builds a timeline from the run event log:
+
+- Tool calls with risk badges and arguments.
+- Tool results with success/failure summaries.
+- Hidden assistant "thoughts".
+- Memory saves.
+- Pending approval with Approve/Deny buttons.
+- Streaming draft text with a cursor.
+
+---
+
+## 🔌 API Usage
+
+The frontend talks to the FastAPI backend at `REACT_APP_API_URL` (default `http://localhost:8000`).
+
+Main calls:
+
+```
+POST /api/conversations
+GET  /api/conversations
+GET  /api/conversations/{id}
+POST /api/chat/stream          # classic chat
+POST /api/runs                 # agent run
+GET  /api/runs/{id}
+GET  /api/runs/{id}/events     # SSE with replay + live updates
+POST /api/runs/{id}/cancel
+POST /api/runs/{id}/approve
+POST /api/runs/{id}/resume
+```
+
+The SSE client parses `id:`, `event:`, and `data:` lines and reconnects using `after=<last_seq>`.
+
+---
+
+## ⚙️ Configuration
+
+Create `.env` in this repository:
+
+```env
+REACT_APP_API_URL=http://localhost:8000
+# Optional, only if the backend sets API_AUTH_TOKEN
+# REACT_APP_API_TOKEN=change-me
 ```
 
 ---
 
-## ⚙️ Configuration & Run Guide
+## ▶️ Run
 
-### Environment Variables
-Configure the backend connection url using a `.env` file in the frontend root:
-
-```env
-REACT_APP_API_URL=http://localhost:8000
+```bash
+npm install
+npm start
 ```
 
-### Installation & Run
+The app opens at <http://localhost:3000>.
 
-1. Navigate to the React app folder:
-   ```bash
-   cd /home/mahmud/Projects/kitty/frontend/llm-chat-interface
-   ```
-2. Install npm packages:
-   ```bash
-   npm install
-   ```
-3. Start the local development server:
-   ```bash
-   npm start
-   ```
+Production build:
 
-The application will run locally at **`http://localhost:3000`**.
+```bash
+npm run build
+```
+
+---
+
+## 🧪 Tests
+
+```bash
+CI=true npm test -- --watchAll=false
+```
+
+The test suite includes a smoke test for the agent run panel.

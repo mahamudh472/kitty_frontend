@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import './App.css';
 import './styles/output.css';
 import ConversationList from './components/ConversationList';
@@ -6,32 +6,381 @@ import ConversationDetail from './components/ConversationDetail';
 import chatService from './services/chatService';
 import { formatTime, generateConversationTitle } from './utils/helpers';
 
+const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+const makeTempConversation = () => ({
+  id: `temp-${Date.now()}`,
+  title: 'New Chat',
+  lastMessage: 'Start a new conversation...',
+  timestamp: formatTime(new Date()),
+  messages: [],
+  isTemporary: true,
+});
+
 function App() {
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(null);
-  const abortControllerRef = useRef(null);
-  const accumulatedResponseRef = useRef('');
-  const preventNextLoadRef = useRef(null);
+  const [agentMode, setAgentMode] = useState(() => {
+    const stored = window.localStorage.getItem('kitty.agentMode');
+    return stored === null ? true : stored === 'true';
+  });
+  const [isSending, setIsSending] = useState(false);
+  const [activeRun, setActiveRun] = useState(null);
+  const [runEvents, setRunEvents] = useState([]);
+  const [pendingApproval, setPendingApproval] = useState(null);
+  const [draftText, setDraftText] = useState('');
 
-  // Load conversations on mount
+  const streamAbortRef = useRef(null);
+  const streamGenerationRef = useRef(0);
+  const preventNextLoadRef = useRef(null);
+  const lastRunSeqRef = useRef(0);
+  const finishedRunRef = useRef(null);
+  const hasLoadedRef = useRef(false);
+  const initialLoadRef = useRef(false);
+  const activeConversationIdRef = useRef(activeConversationId);
+
   useEffect(() => {
-    loadConversations();
+    activeConversationIdRef.current = activeConversationId;
+  }, [activeConversationId]);
+
+  useEffect(() => {
+    window.localStorage.setItem('kitty.agentMode', String(agentMode));
+  }, [agentMode]);
+
+  // ------------------------------------------------------------------
+  // Conversation loading and URL routing
+  // ------------------------------------------------------------------
+  const updateConversation = useCallback((conversationId, updater) => {
+    setConversations((previous) =>
+      previous.map((conversation) =>
+        conversation.id === conversationId ? updater(conversation) : conversation
+      )
+    );
+  }, []);
+
+  const refreshConversation = useCallback(async (conversationId) => {
+    if (!conversationId || String(conversationId).startsWith('temp-')) return;
+    try {
+      const data = await chatService.getConversation(conversationId);
+      updateConversation(conversationId, (conversation) => ({
+        ...conversation,
+        ...data,
+        messages: data.messages,
+        isTemporary: false,
+      }));
+    } catch (error) {
+      console.error('Could not refresh conversation:', error);
+    }
+  }, [updateConversation]);
+
+  const refreshConversationList = useCallback(async () => {
+    try {
+      const data = await chatService.getConversations();
+      setConversations((previous) => {
+        const previousById = new Map(previous.map((item) => [item.id, item]));
+        const merged = data.map((item) => ({
+          ...item,
+          messages: previousById.get(item.id)?.messages || [],
+        }));
+        const knownIds = new Set(merged.map((item) => item.id));
+        const temporary = previous.filter(
+          (item) => item.isTemporary && !knownIds.has(item.id)
+        );
+        return [...temporary, ...merged];
+      });
+    } catch (error) {
+      console.error('Could not refresh conversations:', error);
+    }
+  }, []);
+
+  const handleNewConversation = useCallback(() => {
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+    setActiveRun(null);
+    setRunEvents([]);
+    setPendingApproval(null);
+    setDraftText('');
+    setIsSending(false);
+    const temporary = makeTempConversation();
+    setConversations((previous) => [temporary, ...previous]);
+    setActiveConversationId(temporary.id);
+  }, []);
+
+  const loadConversationDetails = useCallback(async (conversationId) => {
+    try {
+      const data = await chatService.getConversation(conversationId);
+      updateConversation(conversationId, (conversation) => ({
+        ...conversation,
+        ...data,
+        messages: data.messages,
+      }));
+    } catch (error) {
+      console.error('Could not load conversation:', error);
+    }
+  }, [updateConversation]);
+
+  const stopRunStream = useCallback(() => {
+    streamGenerationRef.current += 1;
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+  }, []);
+
+  const clearRunState = useCallback(() => {
+    stopRunStream();
+    setActiveRun(null);
+    setRunEvents([]);
+    setPendingApproval(null);
+    setDraftText('');
+    setIsSending(false);
+    lastRunSeqRef.current = 0;
+    finishedRunRef.current = null;
+  }, [stopRunStream]);
+
+  const finalizeRun = useCallback(async (run, status, content) => {
+    if (!run || finishedRunRef.current === run.id) return;
+    finishedRunRef.current = run.id;
+    setIsSending(false);
+    stopRunStream();
+    setDraftText('');
+    setPendingApproval(null);
+    setActiveRun((previous) =>
+      previous && previous.id === run.id
+        ? { ...previous, status }
+        : previous
+    );
+    if (content && run.conversation_id) {
+      updateConversation(run.conversation_id, (conversation) => {
+        const messages = conversation.messages || [];
+        const alreadyThere = messages.some(
+          (message) => message.role === 'assistant' && message.content === content
+        );
+        if (alreadyThere) return conversation;
+        return {
+          ...conversation,
+          messages: [
+            ...messages,
+            {
+              role: 'assistant',
+              content,
+              timestamp: new Date().toISOString(),
+            },
+          ],
+          lastMessage: content.slice(0, 100),
+        };
+      });
+    }
+    await refreshConversation(run.conversation_id);
+    await refreshConversationList();
+  }, [refreshConversation, refreshConversationList, stopRunStream, updateConversation]);
+
+  const handleRunEvent = useCallback((run, event) => {
+    if (!run || !event) return;
+    if (event.run_id && event.run_id !== run.id) return;
+    lastRunSeqRef.current = Math.max(lastRunSeqRef.current, event.seq || 0);
+    setRunEvents((previous) => {
+      if (previous.some((item) => item.seq === event.seq)) return previous;
+      return [...previous, event].sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    });
+
+    const payload = event.payload || {};
+    switch (event.type) {
+      case 'assistant.delta':
+        setDraftText((previous) => previous + (payload.text || ''));
+        break;
+      case 'assistant.message':
+        if (payload.hidden) {
+          setDraftText('');
+        } else if (payload.content) {
+          setDraftText(payload.content);
+        }
+        break;
+      case 'tool.call':
+        setDraftText('');
+        break;
+      case 'approval.required':
+        setPendingApproval(payload);
+        setActiveRun((previous) =>
+          previous ? { ...previous, status: 'waiting_approval' } : previous
+        );
+        break;
+      case 'approval.resolved':
+        setPendingApproval(null);
+        setActiveRun((previous) =>
+          previous ? { ...previous, status: 'queued' } : previous
+        );
+        break;
+      case 'run.status':
+        setActiveRun((previous) =>
+          previous ? { ...previous, status: payload.status || previous.status } : previous
+        );
+        break;
+      case 'run.queued':
+        setActiveRun((previous) =>
+          previous ? { ...previous, status: 'queued' } : previous
+        );
+        break;
+      case 'run.started':
+      case 'run.resumed':
+        setActiveRun((previous) =>
+          previous ? { ...previous, status: 'running' } : previous
+        );
+        break;
+      case 'usage.updated':
+        setActiveRun((previous) => {
+          if (!previous) return previous;
+          return {
+            ...previous,
+            input_tokens: (previous.input_tokens || 0) + (payload.prompt_tokens || 0),
+            output_tokens: (previous.output_tokens || 0) + (payload.completion_tokens || 0),
+            cost_usd: (previous.cost_usd || 0) + (payload.cost_usd || 0),
+          };
+        });
+        break;
+      case 'run.completed':
+        finalizeRun(run, 'completed', payload.content);
+        break;
+      case 'run.failed':
+        finalizeRun(run, 'failed', `⚠️ Agent run failed: ${payload.error || 'Unknown error'}`);
+        break;
+      case 'run.cancelled':
+        finalizeRun(run, 'cancelled', null);
+        break;
+      default:
+        break;
+    }
+  }, [finalizeRun]);
+
+  const openRunStream = useCallback(async (run, after = 0, attempt = 0) => {
+    if (!run) return;
+    stopRunStream();
+    const generation = streamGenerationRef.current;
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    try {
+      await chatService.subscribeToRun(run.id, {
+        after,
+        signal: controller.signal,
+        onEvent: (event) => handleRunEvent(run, event),
+      });
+      if (
+        controller.signal.aborted ||
+        generation !== streamGenerationRef.current ||
+        finishedRunRef.current === run.id
+      ) {
+        return;
+      }
+      const snapshot = await chatService.getRun(run.id);
+      if (generation !== streamGenerationRef.current) return;
+      setActiveRun(snapshot);
+      if (TERMINAL_RUN_STATUSES.has(snapshot.status)) {
+        const content =
+          snapshot.status === 'failed'
+            ? `⚠️ Agent run failed: ${snapshot.error || 'Unknown error'}`
+            : null;
+        finalizeRun(snapshot, snapshot.status, content);
+      } else if (attempt < 5) {
+        window.setTimeout(() => {
+          if (generation === streamGenerationRef.current) {
+            openRunStream(run, lastRunSeqRef.current, attempt + 1);
+          }
+        }, 1200);
+      }
+    } catch (error) {
+      if (controller.signal.aborted || generation !== streamGenerationRef.current) return;
+      console.error('Run event stream failed:', error);
+      if (attempt < 4) {
+        window.setTimeout(() => {
+          if (generation === streamGenerationRef.current) {
+            openRunStream(run, lastRunSeqRef.current, attempt + 1);
+          }
+        }, 1500);
+      } else {
+        finalizeRun(run, 'failed', `⚠️ Lost connection to the agent run: ${error.message}`);
+      }
+    }
+  }, [finalizeRun, handleRunEvent, stopRunStream]);
+
+  const restoreActiveRun = useCallback(async (conversationId) => {
+    if (!conversationId || String(conversationId).startsWith('temp-')) return;
+    try {
+      const runs = await chatService.listRuns(conversationId, 'active');
+      if (!runs.length) {
+        if (activeRun && activeRun.conversation_id === conversationId) return;
+        clearRunState();
+        return;
+      }
+      const run = runs[0];
+      setActiveRun({ ...run, input_tokens: 0, output_tokens: 0, cost_usd: 0 });
+      setRunEvents([]);
+      setPendingApproval(run.pending_approval || null);
+      setDraftText('');
+      setIsSending(true);
+      finishedRunRef.current = null;
+      lastRunSeqRef.current = 0;
+      openRunStream(run, 0);
+    } catch (error) {
+      console.error('Could not restore active run:', error);
+    }
+  }, [activeRun, clearRunState, openRunStream]);
+
+  const loadConversations = useCallback(async () => {
+    try {
+      const data = await chatService.getConversations();
+      setConversations((previous) => {
+        const previousById = new Map(previous.map((item) => [item.id, item]));
+        return data.map((item) => ({
+          ...item,
+          messages: previousById.get(item.id)?.messages || [],
+        }));
+      });
+      hasLoadedRef.current = true;
+
+      const path = window.location.pathname;
+      if (path.startsWith('/c/')) {
+        const urlId = path.substring(3);
+        if (data.some((conversation) => conversation.id === urlId)) {
+          setActiveConversationId(urlId);
+          return;
+        }
+      }
+      if (data.length > 0) {
+        setActiveConversationId(data[0].id);
+      } else if (!activeConversationIdRef.current) {
+        handleNewConversation();
+      }
+    } catch (error) {
+      console.error('Could not load conversations:', error);
+      hasLoadedRef.current = true;
+      if (!activeConversationIdRef.current) handleNewConversation();
+    }
+  }, [handleNewConversation]);
+
+  useEffect(() => {
+    if (!initialLoadRef.current) {
+      initialLoadRef.current = true;
+      loadConversations();
+    }
+    return () => stopRunStream();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Load conversation details when active conversation changes
   useEffect(() => {
-    if (activeConversationId && !String(activeConversationId).startsWith('temp-')) {
-      if (preventNextLoadRef.current === activeConversationId) {
-        preventNextLoadRef.current = null; // Reset flag
-        return;
-      }
-      loadConversationDetails(activeConversationId);
+    if (!hasLoadedRef.current || !activeConversationId) return undefined;
+    if (String(activeConversationId).startsWith('temp-')) return undefined;
+    if (preventNextLoadRef.current === activeConversationId) {
+      preventNextLoadRef.current = null;
+      return undefined;
     }
+    loadConversationDetails(activeConversationId);
+    restoreActiveRun(activeConversationId);
+    return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeConversationId]);
 
-  // Update URL path when active conversation changes
   useEffect(() => {
     if (activeConversationId) {
       window.history.pushState(null, '', `/c/${activeConversationId}`);
@@ -40,13 +389,11 @@ function App() {
     }
   }, [activeConversationId]);
 
-  // Handle browser back/forward navigation (popstate)
   useEffect(() => {
     const handlePopState = () => {
       const path = window.location.pathname;
       if (path.startsWith('/c/')) {
-        const id = path.substring(3);
-        setActiveConversationId(id);
+        setActiveConversationId(path.substring(3));
       } else {
         setActiveConversationId(null);
       }
@@ -55,320 +402,248 @@ function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Automatically create a new conversation if list is empty
-  useEffect(() => {
-    if (conversations.length === 0) {
-      handleNewConversation();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversations.length]);
+  // ------------------------------------------------------------------
+  // Sending
+  // ------------------------------------------------------------------
+  const ensureRealConversation = async (conversationId, title) => {
+    if (!String(conversationId).startsWith('temp-')) return conversationId;
+    const created = await chatService.createConversation(title);
+    setConversations((previous) =>
+      previous.map((conversation) =>
+        conversation.id === conversationId
+          ? {
+              ...conversation,
+              ...created,
+              messages: conversation.messages || [],
+              title,
+              isTemporary: false,
+            }
+          : conversation
+      )
+    );
+    preventNextLoadRef.current = created.id;
+    setActiveConversationId(created.id);
+    return created.id;
+  };
 
-  const loadConversations = async () => {
+  const appendAssistantError = (conversationId, message) => {
+    updateConversation(conversationId, (conversation) => ({
+      ...conversation,
+      messages: [
+        ...(conversation.messages || []),
+        {
+          role: 'assistant',
+          content: message,
+          timestamp: new Date().toISOString(),
+        },
+      ],
+      lastMessage: message.slice(0, 100),
+    }));
+  };
+
+  const handleSendMessage = async (message) => {
+    if (!message.trim() || isSending) return;
+    const conversation = conversations.find((item) => item.id === activeConversationId);
+    if (!conversation) return;
+
+    const trimmed = message.trim();
+    const firstMessage = !(conversation.messages || []).length;
+    const title = firstMessage ? generateConversationTitle(trimmed) : conversation.title;
+    let targetId = activeConversationId;
+    setIsSending(true);
+
     try {
-      const data = await chatService.getConversations();
-      setConversations(data);
-      
-      const path = window.location.pathname;
-      if (path.startsWith('/c/')) {
-        const urlId = path.substring(3);
-        const exists = data.some(c => c.id === urlId);
-        if (exists) {
-          setActiveConversationId(urlId);
-          return;
-        } else if (urlId.startsWith('temp-')) {
-          handleNewConversation();
-          return;
-        }
-      }
-
-      if (data.length > 0) {
-        setActiveConversationId(data[0].id);
-      } else {
-        handleNewConversation();
-      }
+      targetId = await ensureRealConversation(targetId, title);
     } catch (error) {
-      console.error('Error loading conversations:', error);
-      setConversations([]);
+      console.error('Could not create conversation:', error);
+      setIsSending(false);
+      appendAssistantError(
+        activeConversationId,
+        '⚠️ Could not create the conversation. Make sure the backend is running.'
+      );
+      return;
+    }
+
+    const userMessage = {
+      role: 'user',
+      content: trimmed,
+      timestamp: new Date().toISOString(),
+    };
+    updateConversation(targetId, (current) => ({
+      ...current,
+      title,
+      messages: [...(current.messages || []), userMessage],
+      lastMessage: trimmed,
+      timestamp: formatTime(new Date()),
+      isTemporary: false,
+    }));
+
+    if (agentMode) {
+      try {
+        const run = await chatService.createRun(targetId, trimmed);
+        setActiveRun(run);
+        setRunEvents([]);
+        setPendingApproval(null);
+        setDraftText('');
+        lastRunSeqRef.current = 0;
+        finishedRunRef.current = null;
+        openRunStream(run, 0);
+      } catch (error) {
+        console.error('Could not start agent run:', error);
+        setIsSending(false);
+        appendAssistantError(
+          targetId,
+          `⚠️ Could not start the agent run: ${error.message}`
+        );
+      }
+      return;
+    }
+
+    // Classic chat stream.
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    let accumulated = '';
+    const streamingMessage = {
+      role: 'assistant',
+      content: '',
+      timestamp: new Date().toISOString(),
+      isStreaming: true,
+    };
+    updateConversation(targetId, (current) => ({
+      ...current,
+      messages: [...(current.messages || []), streamingMessage],
+    }));
+    try {
+      await chatService.sendMessageStream(
+        trimmed,
+        targetId,
+        (chunk) => {
+          accumulated += chunk;
+          updateConversation(targetId, (current) => {
+            const messages = [...(current.messages || [])];
+            messages[messages.length - 1] = {
+              ...messages[messages.length - 1],
+              content: accumulated,
+              isStreaming: true,
+            };
+            return { ...current, messages };
+          });
+        },
+        controller.signal
+      );
+      updateConversation(targetId, (current) => {
+        const messages = [...(current.messages || [])];
+        messages[messages.length - 1] = {
+          ...messages[messages.length - 1],
+          content: accumulated,
+          isStreaming: false,
+        };
+        return {
+          ...current,
+          messages,
+          lastMessage: accumulated.slice(0, 100),
+          timestamp: formatTime(new Date()),
+        };
+      });
+      await refreshConversation(targetId);
+      await refreshConversationList();
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      console.error('Chat streaming failed:', error);
+      updateConversation(targetId, (current) => ({
+        ...current,
+        messages: (current.messages || []).filter((item) => !item.isStreaming),
+      }));
+      appendAssistantError(
+        targetId,
+        '⚠️ Sorry, there was an error processing your request. Please make sure the backend is running.'
+      );
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      setIsSending(false);
     }
   };
 
-  const loadConversationDetails = async (conversationId) => {
+  // ------------------------------------------------------------------
+  // Run controls
+  // ------------------------------------------------------------------
+  const handleCancelRun = async () => {
+    if (!activeRun) return;
     try {
-      const conversationData = await chatService.getConversation(conversationId);
-      
-      // Update the conversation in the list with full message data
-      setConversations(prevConversations =>
-        prevConversations.map(conv =>
-          conv.id === conversationId
-            ? { ...conv, messages: conversationData.messages }
-            : conv
-        )
-      );
+      await chatService.cancelRun(activeRun.id);
     } catch (error) {
-      console.error('Error loading conversation details:', error);
+      console.error('Could not cancel run:', error);
     }
+  };
+
+  const handleApproval = async (decision) => {
+    if (!activeRun || !pendingApproval) return;
+    try {
+      const updated = await chatService.approveRun(
+        activeRun.id,
+        pendingApproval.id,
+        decision
+      );
+      setActiveRun(updated);
+      setPendingApproval(null);
+    } catch (error) {
+      console.error('Could not resolve approval:', error);
+    }
+  };
+
+  const handleResumeRun = async () => {
+    if (!activeRun) return;
+    try {
+      const updated = await chatService.resumeRun(activeRun.id);
+      setActiveRun({ ...updated, input_tokens: 0, output_tokens: 0, cost_usd: 0 });
+      setRunEvents([]);
+      setDraftText('');
+      finishedRunRef.current = null;
+      lastRunSeqRef.current = 0;
+      setIsSending(true);
+      openRunStream(updated, 0);
+    } catch (error) {
+      console.error('Could not resume run:', error);
+    }
+  };
+
+  const handleDismissRun = () => {
+    clearRunState();
+    setIsSending(false);
   };
 
   const handleSelectConversation = (conversationId) => {
     setActiveConversationId(conversationId);
   };
 
-  const handleNewConversation = () => {
-    const tempId = `temp-${Date.now()}`;
-    const newConversation = {
-      id: tempId,
-      title: 'New Chat',
-      lastMessage: 'Start a new conversation...',
-      timestamp: formatTime(new Date()),
-      messages: [],
-      isTemporary: true
-    };
-    setConversations(prev => [newConversation, ...prev]);
-    setActiveConversationId(tempId);
-  };
-
-  const handleSendMessage = async (message) => {
-    // Abort any ongoing stream
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    
-    const activeConversation = conversations.find(c => c.id === activeConversationId);
-    if (!activeConversation) return;
-
-    // Add user message immediately (optimistic update)
-    const userMessage = {
-      role: 'user',
-      content: message,
-      timestamp: new Date().toISOString()
-    };
-
-    const updatedMessages = [...(activeConversation.messages || []), userMessage];
-
-    // Update title if it's the first message
-    let newTitle = activeConversation.title;
-    if (!activeConversation.messages || activeConversation.messages.length === 0) {
-      newTitle = generateConversationTitle(message);
-    }
-
-    // Add empty assistant message for streaming
-    const streamingMessage = {
-      role: 'assistant',
-      content: '',
-      timestamp: new Date().toISOString(),
-      isStreaming: true
-    };
-
-    // If it's a temporary conversation, we create it in the backend first
-    let targetConversationId = activeConversationId;
-    const isTemp = String(activeConversationId).startsWith('temp-');
-    
-    if (isTemp) {
-      try {
-        const backendConv = await chatService.createConversation(newTitle);
-        targetConversationId = backendConv.id;
-      } catch (err) {
-        console.error('Failed to create conversation in backend:', err);
-        setConversations(prevConversations =>
-          prevConversations.map(c =>
-            c.id === activeConversationId
-              ? {
-                  ...c,
-                  messages: [
-                    ...updatedMessages,
-                    {
-                      role: 'assistant',
-                      content: '⚠️ Failed to create conversation in backend. Please ensure backend is running.',
-                      timestamp: new Date().toISOString()
-                    }
-                  ],
-                  lastMessage: 'Error occurred'
-                }
-              : c
-          )
-        );
-        return;
-      }
-    }
-
-    // Update conversation in the list atomically
-    setConversations(prevConversations =>
-      prevConversations.map(c =>
-        c.id === activeConversationId
-          ? {
-              ...c,
-              id: targetConversationId,
-              title: newTitle,
-              messages: [...updatedMessages, streamingMessage],
-              lastMessage: message,
-              timestamp: formatTime(new Date()),
-              isTemporary: false
-            }
-          : c
-      )
-    );
-
-    if (isTemp) {
-      preventNextLoadRef.current = targetConversationId;
-      setActiveConversationId(targetConversationId);
-    }
-
-    accumulatedResponseRef.current = '';
-
-    // Create new abort controller for this stream
-    abortControllerRef.current = new AbortController();
-
-    try {
-      // Stream the response
-      const fullResponse = await chatService.sendMessageStream(
-        message,
-        targetConversationId,
-        (chunk) => {
-          // Accumulate response
-          accumulatedResponseRef.current += chunk;
-          const currentResponse = accumulatedResponseRef.current;
-          
-          // Use functional update to avoid stale closure
-          setConversations(prevConversations =>
-            prevConversations.map(c => {
-              if (c.id === targetConversationId) {
-                const messages = [...c.messages];
-                const lastMessageIndex = messages.length - 1;
-                // Update the last message if it's the assistant's streaming message
-                if (lastMessageIndex >= 0 && messages[lastMessageIndex].role === 'assistant') {
-                  messages[lastMessageIndex] = {
-                    ...messages[lastMessageIndex],
-                    content: currentResponse,
-                    timestamp: new Date().toISOString(),
-                    isStreaming: true
-                  };
-                }
-                return { ...c, messages };
-              }
-              return c;
-            })
-          );
-        },
-        abortControllerRef.current.signal
-      );
-
-      console.log('Streaming complete, updating state...');
-      
-      // Mark streaming as complete - use returned value or accumulated value
-      const finalResponse = fullResponse || accumulatedResponseRef.current;
-      
-      if (finalResponse) {
-        // Force a clean state update by using a new timestamp
-        const completionTimestamp = new Date().toISOString();
-        
-        setConversations(prevConversations => {
-          const updated = prevConversations.map(c => {
-            if (c.id === targetConversationId) {
-              const messages = [...c.messages];
-              const lastMessageIndex = messages.length - 1;
-              if (lastMessageIndex >= 0 && messages[lastMessageIndex].role === 'assistant') {
-                messages[lastMessageIndex] = {
-                  ...messages[lastMessageIndex],
-                  content: finalResponse,
-                  timestamp: completionTimestamp,
-                  isStreaming: false  // Explicitly set to false
-                };
-              }
-              return {
-                ...c,
-                title: newTitle,
-                messages,
-                lastMessage: finalResponse.substring(0, 50) + (finalResponse.length > 50 ? '...' : ''),
-                timestamp: formatTime(new Date())
-              };
-            }
-            return c;
-          });
-          return updated;
-        });
-      }
-      
-      // Clear refs
-      accumulatedResponseRef.current = '';
-      abortControllerRef.current = null;
-      
-      console.log('State update complete, input should be enabled');
-      
-    } catch (error) {
-      console.error('Error sending message:', error);
-
-      // Remove the incomplete streaming message and add error message
-      setConversations(prevConversations =>
-        prevConversations.map(c => {
-          if (c.id === targetConversationId) {
-            // Remove streaming message
-            const messages = [...updatedMessages];
-            
-            // Add error message
-            const errorMessage = {
-              role: 'assistant',
-              content: error.message === 'Stream cancelled' 
-                ? '⚠️ Message cancelled' 
-                : '⚠️ Sorry, there was an error processing your request. Please make sure the backend server is running at http://localhost:8000',
-              timestamp: new Date().toISOString(),
-              isStreaming: false  // Ensure this is false
-            };
-            
-            messages.push(errorMessage);
-            
-            return {
-              ...c,
-              messages,
-              lastMessage: 'Error occurred',
-              timestamp: formatTime(new Date())
-            };
-          }
-          return c;
-        })
-      );
-      
-      // Clear refs
-      accumulatedResponseRef.current = '';
-      abortControllerRef.current = null;
-    } finally {
-      // Safeguard: ensure streaming is always marked as complete
-      setTimeout(() => {
-        setConversations(prevConversations =>
-          prevConversations.map(c => {
-            if (c.id === targetConversationId) {
-              const messages = c.messages.map(msg => 
-                msg.isStreaming ? { ...msg, isStreaming: false } : msg
-              );
-              return { ...c, messages };
-            }
-            return c;
-          })
-        );
-      }, 100);
-    }
-  };
-
   const handleDeleteConversation = async (conversationId) => {
     const isTemp = String(conversationId).startsWith('temp-');
     try {
       if (!isTemp) {
+        const runs = await chatService.listRuns(conversationId, 'active');
+        await Promise.all(runs.map((run) => chatService.cancelRun(run.id).catch(() => null)));
         await chatService.deleteConversation(conversationId);
       }
-      setConversations(prevConversations => {
-        const updated = prevConversations.filter(c => c.id !== conversationId);
-        return updated;
-      });
-
-      // If we deleted the active conversation, start a new empty one
+      if (activeRun && activeRun.conversation_id === conversationId) {
+        clearRunState();
+        setIsSending(false);
+      }
+      setConversations((previous) =>
+        previous.filter((conversation) => conversation.id !== conversationId)
+      );
       if (activeConversationId === conversationId) {
         handleNewConversation();
       }
     } catch (error) {
-      console.error('Error deleting conversation:', error);
+      console.error('Could not delete conversation:', error);
     }
   };
 
-  const activeConversation = conversations.find(c => c.id === activeConversationId);
+  const activeConversation = conversations.find(
+    (conversation) => conversation.id === activeConversationId
+  );
 
   return (
     <div className="App">
@@ -382,6 +657,17 @@ function App() {
       <ConversationDetail
         conversation={activeConversation}
         onSendMessage={handleSendMessage}
+        agentMode={agentMode}
+        onToggleAgentMode={() => setAgentMode((value) => !value)}
+        isSending={isSending}
+        activeRun={activeRun}
+        runEvents={runEvents}
+        pendingApproval={pendingApproval}
+        draftText={draftText}
+        onCancelRun={handleCancelRun}
+        onApproval={handleApproval}
+        onResumeRun={handleResumeRun}
+        onDismissRun={handleDismissRun}
       />
     </div>
   );

@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import AgentRunPanel from './AgentRunPanel';
 
 const formatTime = (dateString) => {
   if (!dateString) return '';
@@ -10,7 +11,21 @@ const formatTime = (dateString) => {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 };
 
-const ConversationDetail = ({ conversation, onSendMessage }) => {
+const ConversationDetail = ({
+  conversation,
+  onSendMessage,
+  agentMode,
+  onToggleAgentMode,
+  isSending,
+  activeRun,
+  runEvents,
+  pendingApproval,
+  draftText,
+  onCancelRun,
+  onApproval,
+  onResumeRun,
+  onDismissRun,
+}) => {
   const [inputMessage, setInputMessage] = useState('');
   const [copiedCode, setCopiedCode] = useState(new Set());
   const messagesEndRef = useRef(null);
@@ -37,6 +52,7 @@ const ConversationDetail = ({ conversation, onSendMessage }) => {
   }, []);
 
   const isStreaming = conversation?.messages?.some(msg => msg.isStreaming) || false;
+  const isBusy = isStreaming || isSending || Boolean(activeRun && ['queued', 'running', 'waiting_approval', 'paused'].includes(activeRun.status));
 
   const scrollToBottom = () => {
     if (!userScrolledRef.current) {
@@ -64,14 +80,14 @@ const ConversationDetail = ({ conversation, onSendMessage }) => {
 
   useEffect(() => {
     scrollToBottom();
-  }, [conversation?.messages]);
+  }, [conversation?.messages, runEvents?.length, draftText]);
 
   useEffect(() => {
     userScrolledRef.current = false;
   }, [conversation?.id]);
 
   const handleSendMessage = async () => {
-    if (inputMessage.trim() === '' || isStreaming) return;
+    if (inputMessage.trim() === '' || isBusy) return;
 
     const message = inputMessage.trim();
     setInputMessage('');
@@ -98,20 +114,24 @@ const ConversationDetail = ({ conversation, onSendMessage }) => {
             💬
           </div>
           <h2 className="text-xl font-semibold text-heading mb-2 tracking-tight">
-            Welcome to LLM Chat
+            Welcome to Kitty
           </h2>
-          <p className="text-sm max-w-[320px] leading-relaxed text-text-muted mb-8">
-            Select a conversation from the sidebar or start a new one to begin chatting
+          <p className="text-sm max-w-[340px] leading-relaxed text-text-muted mb-8">
+            Select a conversation or start a new one. Agent mode can run long tasks with tools,
+            approvals, and a resumable timeline.
           </p>
-          <div className="flex flex-wrap items-center justify-center gap-2 max-w-[420px]">
-            <span className="text-[11px] font-medium text-text-caption px-3 py-1.5 rounded-full border border-border bg-panel">
+          <div className="flex flex-wrap items-center justify-center gap-2 max-w-[460px]">
+            <span className="text-[11px] font-medium text-text-caption px-3 py-1.5 rounded-[999px] border border-border bg-panel">
               Enter — send
             </span>
-            <span className="text-[11px] font-medium text-text-caption px-3 py-1.5 rounded-full border border-border bg-panel">
+            <span className="text-[11px] font-medium text-text-caption px-3 py-1.5 rounded-[999px] border border-border bg-panel">
               Shift + Enter — new line
             </span>
-            <span className="text-[11px] font-medium text-text-caption px-3 py-1.5 rounded-full border border-border bg-panel">
+            <span className="text-[11px] font-medium text-text-caption px-3 py-1.5 rounded-[999px] border border-border bg-panel">
               / — focus input
+            </span>
+            <span className="text-[11px] font-medium text-text-caption px-3 py-1.5 rounded-[999px] border border-border bg-panel">
+              🤖 Agent — tools & approvals
             </span>
           </div>
         </div>
@@ -243,30 +263,67 @@ const ConversationDetail = ({ conversation, onSendMessage }) => {
             </div>
           </div>
         ))}
+        <AgentRunPanel
+          run={activeRun}
+          events={runEvents}
+          draftText={draftText}
+          pendingApproval={pendingApproval}
+          onCancel={onCancelRun}
+          onApproval={onApproval}
+          onResume={onResumeRun}
+          onDismiss={onDismissRun}
+        />
         <div ref={messagesEndRef} />
       </div>
 
       <div className="border-t border-border bg-panel flex-shrink-0">
-        <div className="w-full max-w-4xl mx-auto px-6 py-4 flex items-end gap-2.5">
-          <div className="relative flex-1">
-            <textarea
-              ref={textareaRef}
-              value={inputMessage}
-              onChange={(e) => setInputMessage(e.target.value)}
-              onKeyPress={handleKeyPress}
-              placeholder="Type your message... (Enter to send, Shift+Enter for newline) - Press '/' to focus"
-              rows="3"
-              disabled={isStreaming}
-              className="w-full px-4 py-3 border border-border rounded-xl text-sm font-sans resize-none outline-none transition-all max-h-[120px] min-h-[48px] leading-relaxed text-body bg-white placeholder:text-text-caption focus:border-accent focus:ring-1 focus:ring-accent/20 disabled:bg-muted disabled:opacity-70 disabled:cursor-not-allowed"
-            />
+        <div className="w-full max-w-4xl mx-auto px-6 py-4">
+          <div className="flex items-center justify-between mb-2">
+            <button
+              type="button"
+              onClick={onToggleAgentMode}
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-[999px] border text-[11px] font-semibold transition-all ${
+                agentMode
+                  ? 'bg-accent-bg border-accent/30 text-accent'
+                  : 'bg-panel border-border text-text-muted hover:text-heading'
+              }`}
+              title="Agent mode can use tools, ask for approval, and run long tasks in the background."
+            >
+              <span>🤖</span>
+              Agent mode
+              <span className={`w-7 h-4 rounded-[999px] p-0.5 transition-colors ${agentMode ? 'bg-accent' : 'bg-border'}`}>
+                <span className={`block w-3 h-3 rounded-[999px] bg-white transition-transform ${agentMode ? 'translate-x-3' : 'translate-x-0'}`} />
+              </span>
+            </button>
+            <span className="text-[11px] text-text-caption">
+              {agentMode
+                ? 'Tools, approvals, resumable background runs'
+                : 'Fast chat only'}
+            </span>
           </div>
-          <button
-            onClick={handleSendMessage}
-            disabled={inputMessage.trim() === '' || isStreaming}
-            className={`flex items-center justify-center px-5 py-0 rounded-xl text-sm font-semibold text-white transition-all h-11 min-w-[48px] whitespace-nowrap ${inputMessage.trim() === '' || isStreaming ? 'bg-text-caption cursor-not-allowed opacity-60' : 'bg-accent hover:bg-accent-hover hover:shadow-base active:translate-y-0'}`}
-          >
-            {isStreaming ? '...' : '➤'}
-          </button>
+          <div className="flex items-end gap-2.5">
+            <div className="relative flex-1">
+              <textarea
+                ref={textareaRef}
+                value={inputMessage}
+                onChange={(e) => setInputMessage(e.target.value)}
+                onKeyPress={handleKeyPress}
+                placeholder={agentMode
+                  ? 'Give Kitty a task... (Enter to send, Shift+Enter for newline)'
+                  : 'Type your message... (Enter to send, Shift+Enter for newline) - Press \'/\' to focus'}
+                rows="3"
+                disabled={isBusy}
+                className="w-full px-4 py-3 border border-border rounded-xl text-sm font-sans resize-none outline-none transition-all max-h-[120px] min-h-[48px] leading-relaxed text-body bg-white placeholder:text-text-caption focus:border-accent focus:ring-1 focus:ring-accent/20 disabled:bg-muted disabled:opacity-70 disabled:cursor-not-allowed"
+              />
+            </div>
+            <button
+              onClick={handleSendMessage}
+              disabled={inputMessage.trim() === '' || isBusy}
+              className={`flex items-center justify-center px-5 py-0 rounded-xl text-sm font-semibold text-white transition-all h-11 min-w-[48px] whitespace-nowrap ${inputMessage.trim() === '' || isBusy ? 'bg-text-caption cursor-not-allowed opacity-60' : 'bg-accent hover:bg-accent-hover hover:shadow-base active:translate-y-0'}`}
+            >
+              {isBusy ? '...' : '➤'}
+            </button>
+          </div>
         </div>
       </div>
     </div>
