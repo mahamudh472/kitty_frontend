@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Kitty logo">
+  <defs>
+    <linearGradient id="bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#0369a1"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+
+  <!-- Ears -->
+  <path d="M150 216 126 106c-2-9 5-15 13-11l103 59Z" fill="#fff"/>
+  <path d="M362 216 386 106c2-9-5-15-13-11l-103 59Z" fill="#fff"/>
+  <path d="M162 190 148 128l72 42Z" fill="#7dd3fc"/>
+  <path d="M350 190 364 128l-72 42Z" fill="#7dd3fc"/>
+
+  <!-- Head -->
+  <path d="M256 158c-56 0-106 36-120 92-14 56-4 106 30 136 28 26 60 38 90 38s62-12 90-38c34-30 44-80 30-136-14-56-64-92-120-92Z" fill="#fff"/>
+
+  <!-- Eyes -->
+  <ellipse cx="208" cy="286" rx="17" ry="24" fill="#0c4a6e"/>
+  <ellipse cx="304" cy="286" rx="17" ry="24" fill="#0c4a6e"/>
+  <circle cx="203" cy="278" r="5.5" fill="#fff" opacity=".9"/>
+  <circle cx="299" cy="278" r="5.5" fill="#fff" opacity=".9"/>
+
+  <!-- Nose and mouth -->
+  <path d="M242 310q14-9 28 0l-14 15Z" fill="#0c4a6e"/>
+  <path d="M256 325v8m0 0q0 10-13 13m13-13q0 10 13 13" fill="none" stroke="#0c4a6e" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- Whiskers -->
+  <g fill="none" stroke="#0c4a6e" stroke-width="7" stroke-linecap="round" opacity=".5">
+    <path d="M178 302 126 294M176 326 126 336"/>
+    <path d="M334 302 386 294M336 326 386 336"/>
+  </g>
+</svg>
